@@ -18,9 +18,12 @@ T0 = 1_792_400_400 // 60 * 60     # a minute boundary
 PW = "test-only-pw"
 
 
+KEY = SigningKey.generate()
+
+
 def setup_module():
     init_db(drop=True)
-    key = SigningKey.generate()
+    key = KEY
     seed = {"centres": [dict(id="TCX", name="Test centre", state="S", district="D", lat=20, lon=80, label="mock",
                              public_key=public_key_b64(key))],
             "batches": [dict(id="TCX-B1", centre_id="TCX", job_role="r", qp_code="SSC/Q2212", room="R1",
@@ -72,3 +75,25 @@ def test_end_to_end_flag_review_and_scoping():
         log = c.get("/v1/audit-log", headers=off).json()
         assert any(a["action"] == "centre_response" for a in log) and any(a["target"] == f"flag:{fid}" for a in log)
         assert c.get("/v1/risk-queue").status_code == 401
+
+
+def test_centre_cannot_change_its_own_calibration():
+    from cloud.db import Flag
+    with TestClient(app) as c:
+        off, op = tok(c, "officer"), tok(c, "op")
+        cam = Packetizer("TCX", "CAM-X", KEY)
+        assert c.post("/v1/ingest/packets", json=[cam.build(T0 + 7200, **{"occ": 3, "ev": "OK", "cfg": "c0ffee01"})]).status_code == 200
+        bad = {"role": "room", "room_polygon": [[0, 0], [10, 0]]}
+        assert c.put("/v1/cameras/TCX:CAM-X/config", json=bad, headers=op).status_code == 422
+        good = {"role": "room", "room_polygon": [[0, 0], [10, 0], [10, 10]]}
+        r = c.put("/v1/cameras/TCX:CAM-X/config", json=good, headers=op).json()
+        assert r["status"] == "pending_approval"
+        assert "_hash" not in c.get("/v1/cameras/TCX:CAM-X/config", headers=off).json()
+        r = c.post("/v1/cameras/TCX:CAM-X/config/approve", headers=off).json()
+        assert r["status"] == "approved" and r["hash"]
+        assert c.post("/v1/cameras/TCX:CAM-X/config/approve", headers=op).status_code == 403
+        # the edge silently switches to another calibration
+        c.post("/v1/ingest/packets", json=[cam.build(T0 + 7260, **{"occ": 3, "ev": "OK", "cfg": "deadbeef"})])
+        with SessionLocal() as db:
+            analyze.integrity_flags(db, db.get(analyze.Centre, "TCX")); db.commit()
+            assert db.query(Flag).filter_by(centre_id="TCX", type="config_changed").count() == 1

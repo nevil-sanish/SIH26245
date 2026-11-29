@@ -42,7 +42,10 @@ export default function Calibration() {
   const save = async () => {
     const cfg = { door_line: door.length === 2 ? door : null, room_polygon: room.length >= 3 ? room : null, assets,
       timestamp_roi: roi.length === 2 ? [roi[0][0], roi[0][1], roi[1][0] - roi[0][0], roi[1][1] - roi[0][1]] : null };
-    try { await api(`/v1/cameras/${encodeURIComponent(camera)}/config`, { method: "PUT", body: JSON.stringify(cfg) }); setMsg("saved"); }
+    try {
+      const r = await api<{ status?: string }>(`/v1/cameras/${encodeURIComponent(camera)}/config`, { method: "PUT", body: JSON.stringify(cfg) });
+      setMsg(r?.status === "pending_approval" ? "sent for officer approval" : "saved");
+    }
     catch (e) { setMsg(String((e as Error).message)); }
   };
   return (

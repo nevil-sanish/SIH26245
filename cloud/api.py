@@ -27,9 +27,12 @@ from cloud.db import (ROOT, AuditLog, Batch, Camera, Case, CaseAction, Centre, D
                       Packet, Reconciliation, SessionLocal, User, init_db)
 from cloud.ingest import ingest, server_key
 from cloud.sidh_mock import check_password, export_batch
+from edge.zones import config_hash, validate_config
 
-SECRET = os.environ.get("SAKSHI_JWT_SECRET", "dev-only-change-me")
 DEV = os.environ.get("SAKSHI_DEV", "1") == "1"
+SECRET = os.environ.get("SAKSHI_JWT_SECRET", "dev-only-change-me")
+if not DEV and (SECRET == "dev-only-change-me" or len(SECRET) < 32):
+    raise RuntimeError("SAKSHI_JWT_SECRET must be set to a random value of ≥ 32 characters outside dev (SAKSHI_DEV=0)")
 THUMB_RETENTION_DAYS = 90
 OFFICERS = ("admin", "state_monitor", "district_officer", "inspector")
 
@@ -398,13 +401,64 @@ def get_config(camera_id: str, u=Depends(user), db=Depends(db_session)):
 
 @app.put("/v1/cameras/{camera_id}/config")
 async def put_config(camera_id: str, request: Request, u=Depends(user), db=Depends(db_session)):
+    """The centre is the monitored party: its operator may only *propose* a calibration (door line, zones, detector).
+    An officer approves it (or an admin/officer sets it directly). Packets carry the hash of the config the edge ran;
+    the cloud flags `config_changed` when it differs from the approved one."""
     cam = get_or_404(db, Camera, camera_id, "camera")
-    if u["role"] not in ("admin", "centre_operator"):
-        raise HTTPException(403, "admin or the centre's operator only")
+    if u["role"] not in ("centre_operator", *OFFICERS):
+        raise HTTPException(403, "officers or the centre's operator only")
     can_see(u, cam.centre_id)
-    cam.config = await request.json()
+    body = await request.json()
+    if not isinstance(body, dict):
+        raise HTTPException(422, "config must be a JSON object")
+    errs = validate_config({k: v for k, v in body.items() if not k.startswith("_")})
+    if errs:
+        raise HTTPException(422, "; ".join(errs))
+    cur = dict(cam.config or {})
+    if u["role"] == "centre_operator":
+        cam.config = {**cur, "_proposed": body, "_proposed_by": u["sub"]}
+        audit(db, u, "calibrate_proposed", f"camera:{camera_id}")
+        return {"ok": True, "status": "pending_approval"}
+    cam.config = _approved(body, u, cur)
     audit(db, u, "calibrate", f"camera:{camera_id}")
-    return {"ok": True}
+    return {"ok": True, "status": "approved", "hash": cam.config["_hash"]}
+
+
+@app.post("/v1/cameras/{camera_id}/config/approve")
+def approve_config(camera_id: str, u=Depends(officer), db=Depends(db_session)):
+    cam = get_or_404(db, Camera, camera_id, "camera")
+    prop = (cam.config or {}).get("_proposed")
+    if not prop:
+        raise HTTPException(404, "no proposed config")
+    cam.config = _approved(prop, u, cam.config)
+    audit(db, u, "calibrate_approved", f"camera:{camera_id}")
+    return {"ok": True, "status": "approved", "hash": cam.config["_hash"]}
+
+
+class DoorCalibration(BaseModel):
+    in_tp: int          # entries the officer counted that the door camera also reported
+    in_fn: int          # entries the officer counted that the camera missed
+    note: str = ""
+
+
+@app.post("/v1/cameras/{camera_id}/door-calibration")
+def door_calibration(camera_id: str, body: DoorCalibration, u=Depends(officer), db=Depends(db_session)):
+    """Officer-counted door calibration (e.g. one arrival hour, counted by hand against the camera's entry timeline).
+    H1 uses it as a per-camera beta-binomial null; the chronic (multi-day) test needs >= 30 counted entries."""
+    cam = get_or_404(db, Camera, camera_id, "camera")
+    if body.in_tp < 0 or body.in_fn < 0 or body.in_tp + body.in_fn == 0:
+        raise HTTPException(422, "counts must be >= 0 and not both 0")
+    old = (cam.config or {}).get("_door_calib") or {}
+    cal = {"in_tp": old.get("in_tp", 0) + body.in_tp, "in_fn": old.get("in_fn", 0) + body.in_fn}
+    cam.config = {**(cam.config or {}), "_door_calib": cal}
+    audit(db, u, "door_calibration", f"camera:{camera_id}")
+    return {"ok": True, **cal}
+
+
+def _approved(body: dict, u: dict, cur: dict | None) -> dict:
+    clean = {k: v for k, v in body.items() if not k.startswith("_")}
+    keep = {k: v for k, v in (cur or {}).items() if k in ("_running", "_door_calib")}   # cloud-side state, not calibration
+    return {**clean, **keep, "_hash": config_hash(clean), "_approved_by": u["sub"]}
 
 
 # --- privacy / audit / accuracy / red-team -----------------------------------------------------

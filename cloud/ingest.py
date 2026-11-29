@@ -111,6 +111,22 @@ def _gaps(db: Session, c: str, p: dict, prev: Packet | None):
                 g.resolved = True
 
 
+def _config_check(db: Session, cam_row: Camera, p: dict, label: str):
+    """Calibration tamper: the edge's measuring config (hash `cfg` in every packet) changed without an officer approving
+    the new one, or differs from a full approved config. Approved changes (new hash == approved hash) are silent."""
+    run = p.get("cfg")
+    if not run:
+        return
+    conf = dict(cam_row.config or {})
+    approved, last = conf.get("_hash"), conf.get("_running")
+    full = "detect" in conf            # dashboard calibrations carry geometry only; a full config pins the detector too
+    if (last and run != last and run != approved) or (full and approved and run != approved):
+        db.add(IntegrityEvent(centre_id=p["c"], cam=p["cam"], ts=int(p["t"]), kind="config_changed", label=label,
+                              value={"running": run, "previous": last, "approved": approved}))
+    if run != last:
+        cam_row.config = {**conf, "_running": run}
+
+
 def _expand(db: Session, p: dict, label: str):
     c, cam, t = p["c"], p["cam"], int(p["t"])
     cam_row = db.get(Camera, f"{c}:{cam}")
@@ -120,6 +136,7 @@ def _expand(db: Session, p: dict, label: str):
     cam_row.last_seen = datetime.now(timezone.utc)
     cam_row.last_t = max(cam_row.last_t or 0, t)
     cam_row.unavailable = p.get("na")
+    _config_check(db, cam_row, p, label)
     for off in p.get("ei", []):
         db.add(DoorEvent(centre_id=c, cam=cam, ts=t + off, direction="in", label=label))
     for off in p.get("eo", []):

@@ -57,11 +57,11 @@ where each part of it lives. Deviations from the prompt's letter are in [`DECISI
 {"c":"TC0421","cam":"CAM-DOOR","t":1792391400,"seq":12,"tier":"W","prev":"9f2c…16hex",
  "in":3,"out":1,"ei":[4,31,50],"eo":[12],"occ":17,"oc":[16,17,17,18,17,17],"tr":1,
  "use":{"LATHE-01":0},"aid":{"LATHE-01":0.91},"clk":-4.0,"ph":"c3d1f0a29b7e4411",
- "ev":"OK","flags":["loop"],"q":143.2,"na":["ocr"],"sig":"<ed25519 b64>"}
+ "ev":"OK","flags":["loop"],"q":143.2,"na":["ocr"],"cfg":"3f9a01c2","sig":"<ed25519 b64>"}
 ```
 `ei`/`eo` = second offsets of door entries/exits inside the minute (H1 needs event times); `oc` = six 10-s
 occupancy samples; `clk` = OCR clock − device clock (s); `ph` = pHash of a people-present keyframe; `ev` = camera
-evidence; `na` = modules unavailable (fail loudly); `prev` = SHA-256 prefix of the previous packet incl. its sig.
+evidence; `na` = modules unavailable (fail loudly); `cfg` = hash of the measuring config; `prev` = SHA-256 prefix of the previous packet incl. its sig.
 **Normal** tier adds `thumb` (96×54 face-blurred JPEG, anomalies only). **Audit** tier = sealed clips on the edge.
 
 **Labels.** Every observation/flag row has `label ∈ {measured, simulated, mock}`. Measured = real model output from
@@ -75,9 +75,10 @@ engine abstains (`INSUFFICIENT_EVIDENCE`) and a `data_gap` flag is raised — si
 
 | Flag | Engine | Rule (defaults in code) |
 |---|---|---|
-| `unmatched_checkin` | H1 | Hungarian match check-ins ↔ door entries within ±300 s; flag if unmatched share > 10 % **and** binomially improbable given the measured door recall (p < 0.01) |
+| `unmatched_checkin` | H1 | Hungarian match check-ins ↔ door entries within ±300 s; flag if unmatched share ≥ 10 % **and** improbable from missed detections (p < 0.01): beta-binomial with the camera's calibration (officer-counted entries + inspection days), binomial with a global recall when uncalibrated |
+| `chronic_unmatched` | H1 centre | unmatched check-ins pooled over the batch's last 20 FULL sessions; beta-binomial null from the camera's calibration (≥ 30 entries needed), p < 0.001 and ≥ 5 % excess |
 | `burst` | H1 | ≥ 10 check-ins in 60 s |
-| `checkin_then_leave` | H1 | net mid-session exits (outside breaks, first/last 15 min ignored) ≥ 20 % of check-ins |
+| `checkin_then_leave` | H1 | net mid-session exits (outside breaks, first/last 15 min ignored) ≥ 10 % of check-ins and improbable as door errors (Poisson, p < 0.01) — or ≥ 2 departures at p < 0.1 confirmed by a sustained room-occupancy drop ≥ 3 |
 | `inflation` | H1 | 95th-pct trainee occupancy (minus trainers, breaks excluded) < 80 % of check-ins |
 | `ghost_session` | H1 | > 20 % of check-ins while the room is empty |
 | `trainee_hours_gap` | H1 | claimed trainee-hours − area under occupancy > 20 % → also ₹-at-risk |
@@ -90,8 +91,10 @@ engine abstains (`INSUFFICIENT_EVIDENCE`) and a `data_gap` flag is raised — si
 | `asset_missing` | S1 | observed < sanctioned (QP list × enrolment) |
 | `inspection_shadow` | H3 | permutation test (score higher within ±3 d of audits, p < 0.05) **and** PELT change points near ≥ half the audits |
 | `data_gap` | ingest/H1 | seq gap, chain break, or occupancy coverage < 70 % of a scheduled session |
+| `config_changed` | ingest | packet `cfg` (hash of the camera's measuring config, `edge/config.py`) changed without an officer-approved config of that hash |
 
-Integrity Score (0–100) = 100 − Σ weight × severity over the H1 signals computable at that evidence level
+Integrity Score (0–100) = 100 − Σ weight × severity over the H1 signals computable at that evidence level — including
+signals below their flag threshold (a session with a small unmatched excess scores a little lower without being flagged),
 (weights in `cloud/engines/reconcile.py::WEIGHTS`). Centre risk (0–100) = saturating combination of open flags
 × evidence discount (REDUCED 0.6), top-3 reasons listed (`cloud/engines/risk.py`).
 
@@ -119,6 +122,8 @@ See [`REQUIREMENT_AUDIT.md`](REQUIREMENT_AUDIT.md) — every PS sentence and D1�
 - Engines stay pure (inputs = numbers/lists, outputs = dicts with `flag`, `severity`, `detail`); DB access only in
   `cloud/analyze.py` / `cloud/api.py`.
 - New flag type → add to `FLAG_WEIGHT` (risk), `NEXT_STEP` (analyze), `FRAUD_FLAGS` (eval) and the dashboard text.
+- Camera calibration: centre operators propose (`PUT /v1/cameras/{id}/config`), officers approve; door recall per
+  camera via `POST /v1/cameras/{id}/door-calibration`. Cloud-side keys in `Camera.config` start with `_`.
 - Any image leaving the edge goes through `edge/privacy.py`. No face recognition, no person embeddings, no
   cross-session IDs, no behaviour scoring, no automatic penalties.
 - Pin every dependency; run `scripts/check_licenses.py` after adding one; record it in `THIRD_PARTY_LICENSES.md`.

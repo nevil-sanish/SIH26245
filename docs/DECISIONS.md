@@ -32,9 +32,9 @@ with the reason. Numbers marked *pending* are filled from GPU-VM runs (`scripts/
 | PaddleOCR on DVR overlay | `en_PP-OCRv5_mobile_rec` read the burned clock exactly (12:01:05 at t = 65 s), 0.12 s per read | 2026-10-20 |
 | Honest-control FP of `unmatched_checkin` | 20–35 % with a fixed 10 % threshold at 90 % door recall → replaced by a binomial test against the *measured* recall: 1/120 | redteam sims, 2026-10-20 |
 | `react-leaflet` licence | Hippocratic-2.1 → rejected | npm registry, 2026-10-20 |
-| Edge CPU fps `[Guessing]` | **4.94 fps** on Kaggle's 4 vCPU Xeon 2.0 GHz (door camera, RF-DETR Nano COCO @384 + ByteTrack + all integrity checks, 301 frames, 251 B per packet); was 2.3 on Colab's 2 vCPU; target-PC figure still to measure | `data/work/cpu_benchmark.json`, Kaggle 2026-10-22 |
+| Edge CPU fps `[Guessing]` | **4.24 fps** in the final run (4.94 in an earlier run of the same day) on Kaggle's 4 vCPU Xeon 2.0 GHz (door camera, RF-DETR Nano COCO @384 + ByteTrack + all integrity checks, 301 frames, 251 B per packet); was 2.3 on Colab's 2 vCPU; target-PC figure still to measure | `data/work/cpu_benchmark.json`, Kaggle 2026-10-22 |
 | Door P/R (MEVA G420, ±4 s) | at `door_min_frames` 2: entries **P 1.000 / R 0.905** (42 GT); exits on the 42-exit clip **P 0.912 / R 0.756**; any-direction 1.000 / 0.955 at 720p, 0.949 / 0.841 in low light. Was entries 0.977 / 1.000, exits P 0.25 on 2 GT (Colab 2026-10-20) | ACCURACY_REPORT, Kaggle T4 2026-10-22 |
-| Count MAE (SCUT-HEAD Part A test, 500 images, mean 34.4 heads) | 640 px model, deployed ONNX via `edge.detect`: **1.52 @ thr 0.35** (target 1.5; PyTorch 1.618 @ 0.40, early stop at epoch 45/80). Was 2.21 for the 512 px model. Per-frame person count on the MEVA door clip: 0.887 | `data/work/head_onnx_check.json`, Kaggle T4 2026-10-22 |
+| Count MAE (SCUT-HEAD Part A test, 500 images, mean 34.4 heads) | *Superseded:* "1.52 @ thr 0.35" was test MAE at a test-chosen threshold. Valid-chosen final value of 2026-10-22: **1.648** (tile 640, thr 0.5); see the 2026-11-29 section for the current one. PyTorch 1.618 @ 0.40, early stop at epoch 45/80. Was 2.21 for the 512 px model. Per-frame person count on the MEVA door clip: 0.887 | `data/work/head_onnx_check.json`, Kaggle T4 2026-10-22 |
 | ₹ per trainee-hour `[Likely]` | **assumption ₹50** until a PMKVY cost-norm citation is added (`cloud/engines/risk.py`) | — |
 | QP codes for demo trades `[Likely]` | SSC/Q2212, AMH/Q0301, ELE/Q3104 — **mock**, to verify against NSDC QP documents | — |
 | SIDH export format `[Likely]` | not public → mock adapter defines the expected shape (`cloud/sidh_mock.py`) | — |
@@ -107,3 +107,25 @@ The threshold grid was widened to 0.65 after the first valid pick hit the grid e
 
 `make edge-demo` is covered by the Kaggle measured run (`redteam.runner prepare` + `video` on the GPU, packets in
 `data/demo/packets.jsonl`), so no local run is needed.
+
+## Changes of 2026-11-29 (review → fixes)
+
+Found by reading the final run's outputs, not by a test failing. The two marked † were designed after looking at the
+R2b / R3b misses, so a reader can discount them; both are new evidence paths, not moved thresholds.
+
+| Change | Why |
+|---|---|
+| OCR failure is logged (`ClockReader.error` → run summary `errors`, `[ocr]` traceback) and `scripts/check_modules.py` prints `MODULE_CHECK_FAILED` | all 37 measured packets of the 2026-10-22 run carried `na:["ocr"]`: `clock_drift` / `clock_non_monotonic` never ran and R4 was caught by pHash alone. A Kaggle CPU kernel with the same pins read the clock fine (`19-10-2026 12:01:05`), so the cause is specific to the pipeline's GPU venv; the next run's log shows it |
+| Report lists each expected tamper flag of each video scenario separately, plus unavailable modules | a scenario "passed" when any expected flag fired, which hid the missing clock check |
+| Camera config: a centre operator only *proposes*; an officer approves (`POST /v1/cameras/{id}/config/approve`); schema validation (`edge/config.py`); every packet carries `cfg` (hash of the measuring config); the cloud raises `config_changed` when it changes without approval | the monitored party could move its own door line through `PUT /v1/cameras/{id}/config`, defeating H1 |
+| API refuses to start outside dev (`SAKSHI_DEV=0`) with the default or a short `SAKSHI_JWT_SECRET` | the default `dev-only-change-me` was a working production secret |
+| Per-camera door calibration (`POST /v1/cameras/{id}/door-calibration`, officer-counted entries, plus inspection-day sessions) → `unmatched_checkin` uses a beta-binomial null | the binomial test plugged in one global recall (0.9 in the cloud, 0.905 measured on 42 entries, 95 % CI ≈ 0.78–0.97). The simulator drew noise from the same value the engine assumed, so the reported honest FP was optimistic by construction; the sensitivity table now shows the effect |
+| † New centre-level flag `chronic_unmatched`: unmatched check-ins pooled over the last 20 FULL sessions of a batch, beta-binomial null from the camera's calibration, alpha 0.001 (re-tested daily), ≥ 5 % excess; scenario R2c (3 of 30 absent on 20 days) and control N4 | R2b is undetectable in one session (≈ 10 % caught at recall 0.905; ≈ 42 % even at 0.98), but chronic proxying accumulates. Calibration size sets the power (scratch calculation: 400 counted entries → ≈ 85 %, 200 → ≈ 48 %), so the install procedure counts ~400 entries. Reported on its own row; the per-session FN keeps its old definition |
+| † `checkin_then_leave` also fires when weaker door evidence (p < 0.1, ≥ 2 departures) agrees with a sustained room-occupancy drop (≥ max(3, half the departures), best split, ≥ 20 min each side) | door errors and room-count errors are independent; a *relative* drop is unaffected by a per-camera count bias, unlike the reverted absolute room-camera witness for R2b |
+| Sensitivity table: true recall 0.85 / 0.88 / measured / 0.93 × engine (point recall vs per-camera calibration), plus a 15 % per-session count bias | shows how honest FP and FN move when the world differs from the noise model |
+| Head ONNX options chosen on valid: NMS 0.6 / 0.8 / off, flip TTA, tiles, 0.01 threshold grid, linear count calibration kept only if its leave-one-out valid MAE is lower; bootstrap CI per option | class-agnostic NMS 0.6 ran on every RF-DETR pass (set-based, needs none) and the tiled path ran slicer NMS 0.5 too, consistent with the undercount (bias −0.21 / −0.32); valid MAE moved 1.93 → 1.82 → 2.30 across 0.05 steps |
+| Fine-tune v3 (`sakshi-finetune-v3`): checkpoint picked by Part A valid **count MAE** over all saved checkpoints (every 5 epochs, early-stop patience 20), then a Part A-only second stage at lr 3e-5 kept only if it lowers that MAE | the earlier run stopped on EMA mAP at epoch 45; counting is the task (mAP75 0.28) |
+| Door sweep adds the ByteTrack lost-track buffer (2 / 4 s) and detector threshold (0.4 / 0.3); sampling stays 5 fps | exit recall 0.756 limits R3b; the 4-vCPU benchmark processes ≈ 4–5 frames/s, so a faster door rate is not affordable |
+| Robustness table drops its fps column; CI runs Python 3.11 (as the pipeline) | those rows ran on CUDA (40–49 fps) next to one CPU-speed row, so the column did not compare |
+
+Results of the run with these changes: see the section below once it is filled.

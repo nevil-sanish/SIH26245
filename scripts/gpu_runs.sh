@@ -11,6 +11,7 @@ git log --oneline -1
 
 pip install -q uv==0.9.5
 unset UV_SYSTEM_PYTHON                      # Kaggle's image sets it: uv would install into the VM's Python, not the venv
+export MPLBACKEND=Agg                       # notebook kernels export an inline backend the venv does not have (PaddleOCR imports matplotlib)
 uv venv -q -p 3.11 /tmp/venv
 grep -v '^onnxruntime==' edge/requirements.txt > edge/req_gpu.txt     # same pins, GPU build of ONNX Runtime
 uv pip install -q --python /tmp/venv/bin/python -r edge/req_gpu.txt onnxruntime-gpu==1.31.0 gdown==5.2.0 patool==4.0.1

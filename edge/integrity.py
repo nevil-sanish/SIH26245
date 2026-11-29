@@ -102,16 +102,29 @@ class ClockReader:
     'module unavailable' instead of silently passing.
     """
 
+    _shared: tuple | None = None   # (model, error): PaddleX refuses a second init in one process
+
     def __init__(self, roi, fmt: str):
         self.roi, self.fmt = roi, fmt
-        self.error = None
+        if ClockReader._shared is None:
+            ClockReader._shared = self._load()
+        self._ocr, self.error = ClockReader._shared
+
+    @staticmethod
+    def _load():
+        import os
+        # PaddleOCR imports matplotlib; an inherited notebook backend (Jupyter/Kaggle set
+        # module://matplotlib_inline...) makes that import fail where the backend isn't installed.
+        if os.environ.get("MPLBACKEND", "").startswith("module://"):
+            os.environ["MPLBACKEND"] = "Agg"
         try:
             from paddleocr import TextRecognition  # recognition-only model: the ROI is already a text line
-            self._ocr = TextRecognition(model_name="en_PP-OCRv5_mobile_rec")
+            return TextRecognition(model_name="en_PP-OCRv5_mobile_rec"), None
         except Exception as e:  # noqa: BLE001 — any import/model failure = module unavailable
             import traceback
-            self._ocr, self.error = None, f"PaddleOCR unavailable: {e!r}"
-            print(f"[ocr] {self.error}\n{traceback.format_exc()}", flush=True)
+            err = f"PaddleOCR unavailable: {e!r}"
+            print(f"[ocr] {err}\n{traceback.format_exc()}", flush=True)
+            return None, err
 
     @property
     def available(self) -> bool:

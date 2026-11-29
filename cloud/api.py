@@ -27,7 +27,7 @@ from cloud.db import (ROOT, AuditLog, Batch, Camera, Case, CaseAction, Centre, D
                       Packet, Reconciliation, SessionLocal, User, init_db)
 from cloud.ingest import ingest, server_key
 from cloud.sidh_mock import check_password, export_batch
-from edge.zones import config_hash, validate_config
+from edge.config import config_hash, validate_config
 
 DEV = os.environ.get("SAKSHI_DEV", "1") == "1"
 SECRET = os.environ.get("SAKSHI_JWT_SECRET", "dev-only-change-me")

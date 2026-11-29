@@ -1,6 +1,9 @@
 # SAKSHI head-detector fine-tune (RF-DETR Nano on SCUT-HEAD) for a Kaggle T4 kernel (internet + GPU on).
 # Port of models/finetune_heads_colab.ipynb; changes: 640 px (was 512), up to 80 epochs with early stopping (was 30 fixed), threshold picked on the Part A (classroom)
 # images of valid only, data in /tmp, outputs in /kaggle/working/out (attach that kernel as input to scripts/gpu_runs.sh).
+# v3 (2026-11-29): the checkpoint is chosen by *count MAE* on Part A valid (counting is the task; mAP75 is 0.28 and the
+# mAP-based early stop ended at epoch 45), then a short Part A-only second stage (classroom CCTV is the deployment
+# domain) is kept only if it lowers that valid MAE. Test images are never used for any choice.
 import os, sys, glob, json, shutil, random, subprocess, xml.etree.ElementTree as ET
 from pathlib import Path
 
@@ -69,21 +72,17 @@ print('test_A (classroom CCTV)', to_coco([(A, s) for s in ids(A, 'test')], W / '
 print('test_B (web)', to_coco([(B, s) for s in ids(B, 'test')], W / 'heads_testB/test'))
 shutil.copytree(W / 'heads_testA/test', D / 'test', dirs_exist_ok=True)
 
-# 3. Fine-tune RF-DETR Nano at 512 px.
+# 3. Fine-tune RF-DETR Nano at 640 px.
 from rfdetr import RFDETRNano
 import numpy as np
 from PIL import Image
-EPOCHS = 80   # upper bound; early stopping (patience 10 epochs on the EMA val mAP) ends it when it plateaus
+EPOCHS = 80   # upper bound; early stopping on the EMA val mAP (patience 20) only ends a clear plateau
 RES = 640   # was 512 in Colab: small back-row heads get more pixels (SCUT-HEAD Part A mean 34 heads/image)
 model = RFDETRNano()
 model.train(dataset_dir=str(D), epochs=EPOCHS, batch_size='auto', lr=1e-4, resolution=RES,
-            output_dir=str(TRAIN), checkpoint_interval=10, early_stopping=True, early_stopping_patience=10,
+            output_dir=str(TRAIN), checkpoint_interval=5, early_stopping=True, early_stopping_patience=20,
             notes={'project': 'SAKSHI SIH26245', 'data': 'SCUT-HEAD A+B trainval'})
-
-# 4. Evaluate; pick the score threshold on valid (not test).
-best = sorted(glob.glob(str(TRAIN / 'checkpoint_best*.pth')))[0]
-print('best checkpoint:', best)
-head = RFDETRNano(pretrain_weights=best, resolution=RES)
+head = None
 
 def counts(split_dir, thr_list):
     ann = json.load(open(f'{split_dir}/_annotations.coco.json'))
@@ -98,7 +97,7 @@ def counts(split_dir, thr_list):
         truth.append(gt[im['id']])
     return np.array(truth), {t: np.array(v) for t, v in pred.items()}
 
-thrs = [round(x, 2) for x in np.arange(0.2, 0.75, 0.05)]
+thrs = [round(x, 2) for x in np.arange(0.2, 0.75, 0.01)]
 # Threshold chosen on the classroom (Part A) images of valid only: that is the deployment domain.
 va = json.load(open(D / 'valid' / '_annotations.coco.json'))
 keep = {i['id'] for i in va['images'] if i['file_name'].startswith(A.parent.name + '_')}
@@ -109,10 +108,52 @@ for i in va['images']:
 json.dump({'images': [i for i in va['images'] if i['id'] in keep], 'annotations': [a for a in va['annotations'] if a['image_id'] in keep],
            'categories': va['categories']}, open(VA / '_annotations.coco.json', 'w'))
 print('valid Part A images', len(keep))
-gt_v, pv = counts(str(VA), thrs)
-mae_v = {t: float(np.abs(pv[t] - gt_v).mean()) for t in thrs}
-thr = min(mae_v, key=mae_v.get)
-res = {'chosen_threshold': thr, 'valid_mae_by_threshold': mae_v, 'resolution': RES, 'epochs': EPOCHS, 'threshold_split': 'valid (Part A classroom images only)', 'valid_A_images': len(keep)}
+
+def pick(ckpts):
+    """(valid MAE, checkpoint, threshold, MAE by threshold) of the checkpoint with the lowest Part A valid count MAE."""
+    global head
+    best = None
+    for ck in ckpts:
+        head = RFDETRNano(pretrain_weights=ck, resolution=RES)
+        gt_v, pv = counts(str(VA), thrs)
+        mae_v = {t: float(np.abs(pv[t] - gt_v).mean()) for t in thrs}
+        t = min(mae_v, key=mae_v.get)
+        print('checkpoint', ck, 'valid A MAE', round(mae_v[t], 3), 'thr', t, flush=True)
+        if best is None or mae_v[t] < best[0]:
+            best = (mae_v[t], ck, t, mae_v)
+    return best
+
+stage1 = pick(sorted(glob.glob(str(TRAIN / 'checkpoint*.pth'))))
+
+# 3b. Second stage: Part A train images only (deployment domain), low LR, from the chosen stage-1 checkpoint.
+stage2 = None
+try:
+    tr = json.load(open(D / 'train' / '_annotations.coco.json'))
+    ka = {i['id'] for i in tr['images'] if i['file_name'].startswith(A.parent.name + '_')}
+    D2 = W / 'heads_A'; (D2 / 'train').mkdir(parents=True, exist_ok=True)
+    for i in tr['images']:
+        if i['id'] in ka:
+            shutil.copy(D / 'train' / i['file_name'], D2 / 'train' / i['file_name'])
+    json.dump({'images': [i for i in tr['images'] if i['id'] in ka], 'annotations': [a for a in tr['annotations'] if a['image_id'] in ka],
+               'categories': tr['categories']}, open(D2 / 'train' / '_annotations.coco.json', 'w'))
+    shutil.copytree(VA, D2 / 'valid', dirs_exist_ok=True)
+    shutil.copytree(VA, D2 / 'test', dirs_exist_ok=True)   # rfdetr wants a test split; valid stands in, never reported
+    print('stage-2 Part A train images', len(ka), flush=True)
+    m2 = RFDETRNano(pretrain_weights=stage1[1], resolution=RES)
+    m2.train(dataset_dir=str(D2), epochs=20, batch_size='auto', lr=3e-5, resolution=RES, output_dir=str(W / 'train_A'),
+             checkpoint_interval=2, early_stopping=True, early_stopping_patience=6,
+             notes={'project': 'SAKSHI SIH26245', 'data': 'SCUT-HEAD Part A train (stage 2)'})
+    stage2 = pick(sorted(glob.glob(str(W / 'train_A' / 'checkpoint*.pth'))))
+except Exception as e:  # stage 2 is optional: stage 1 stays the model if it fails
+    print('stage 2 failed:', repr(e), flush=True)
+chosen = stage2 if stage2 and stage2[0] < stage1[0] else stage1
+_, best, thr, mae_v = chosen
+print('chosen checkpoint:', best, 'thr', thr, flush=True)
+head = RFDETRNano(pretrain_weights=best, resolution=RES)
+res = {'chosen_threshold': thr, 'valid_mae_by_threshold': mae_v, 'resolution': RES, 'epochs': EPOCHS, 'threshold_split': 'valid (Part A classroom images only)', 'valid_A_images': len(keep),
+       'checkpoint': Path(best).name, 'checkpoint_rule': 'lowest Part A valid count MAE over all saved checkpoints',
+       'stage1_valid_mae': round(stage1[0], 3), 'stage2_valid_mae': round(stage2[0], 3) if stage2 else None,
+       'stage': 2 if chosen is stage2 else 1}
 for name, d in [('test_A_classroom', W / 'heads_testA/test'), ('test_B_web', W / 'heads_testB/test')]:
     gt, p = counts(str(d), [thr])
     res[name] = {'images': len(gt), 'mean_heads': float(gt.mean()), 'count_mae': float(np.abs(p[thr] - gt).mean()),

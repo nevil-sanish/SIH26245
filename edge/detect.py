@@ -3,7 +3,8 @@
 Two models (both produced by models/finetune_heads_kaggle.py (or the Colab notebook), fetched by models/download.py):
   rfdetr_nano_coco.onnx  person (COCO class 1)        door cameras, workshops
   rfdetr_nano_head.onnx  head (fine-tuned SCUT-HEAD)  seated classrooms / labs
-Optional SAHI-style tiling (supervision.InferenceSlicer) for small back-row heads on room cameras.
+Optional SAHI-style tiling (supervision.InferenceSlicer) for small back-row heads on room cameras, optional
+horizontal-flip TTA, configurable NMS (off for single-pass RF-DETR) and a linear count calibration.
 
 Fail loudly (PROMPT §5.3): a missing model raises ModuleUnavailable; the caller reports
 "module unavailable" and never silently substitutes another model.
@@ -28,7 +29,8 @@ class ModuleUnavailable(RuntimeError):
 
 class Detector:
     def __init__(self, model_path: str, class_ids: list[int], threshold: float = 0.4,
-                 tile: int | None = None, threads: int | None = None):
+                 tile: int | None = None, threads: int | None = None, nms_iou: float | None = 0.6,
+                 flip: bool = False, count_calib: list[float] | None = None):
         if not Path(model_path).exists():
             raise ModuleUnavailable(f"model missing: {model_path} — run `make setup`")
         so = ort.SessionOptions()
@@ -44,7 +46,13 @@ class Detector:
         self.h, self.w = int(inp.shape[2]), int(inp.shape[3])
         self.class_ids = np.asarray(class_ids)
         self.threshold = threshold
-        self.slicer = sv.InferenceSlicer(callback=self._infer, slice_wh=tile, overlap_wh=tile // 5) if tile else None
+        # RF-DETR is set-based: one pass needs no NMS, and class-agnostic NMS deletes true heads in dense back rows.
+        # nms_iou=None turns it off; tiles always need duplicate removal in their overlaps (0.8 when NMS is off).
+        self.nms_iou, self.flip = nms_iou, flip
+        self.slicer = sv.InferenceSlicer(callback=self._infer, slice_wh=tile, overlap_wh=tile // 5,
+                                         iou_threshold=nms_iou or 0.8) if tile else None
+        # Linear count correction [a, b] fitted on SCUT-HEAD Part A valid (scripts/eval_head_onnx.py), room counts only.
+        self.count_calib = count_calib
 
     def _infer(self, bgr: np.ndarray) -> sv.Detections:
         H, W = bgr.shape[:2]
@@ -61,6 +69,21 @@ class Detector:
         return sv.Detections(xyxy=xyxy.astype(np.float32), confidence=conf[keep].astype(np.float32),
                              class_id=self.class_ids[probs[keep].argmax(1)] if keep.any() else np.zeros(0, int))
 
+    def _pass(self, bgr: np.ndarray) -> sv.Detections:
+        return self.slicer(bgr) if self.slicer else self._infer(bgr)
+
     def __call__(self, bgr: np.ndarray) -> sv.Detections:
-        d = self.slicer(bgr) if self.slicer else self._infer(bgr)
-        return d.with_nms(threshold=0.6)
+        d = self._pass(bgr)
+        if self.flip:   # horizontal-flip test-time augmentation: union of both views, duplicates merged by NMS
+            W = bgr.shape[1]
+            f = self._pass(bgr[:, ::-1].copy())
+            if len(f):
+                f.xyxy = np.stack([W - f.xyxy[:, 2], f.xyxy[:, 1], W - f.xyxy[:, 0], f.xyxy[:, 3]], 1).astype(np.float32)
+            d = sv.Detections.merge([d, f]).with_nms(threshold=self.nms_iou or 0.6)
+        elif self.nms_iou and not self.slicer:
+            d = d.with_nms(threshold=self.nms_iou)
+        return d
+
+    def calibrated(self, n: int) -> int:
+        a, b = self.count_calib
+        return max(0, int(round(a * n + b)))

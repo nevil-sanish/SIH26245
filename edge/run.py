@@ -23,7 +23,9 @@ from edge.outbox import Outbox
 from edge.packet import Packetizer, canonical, load_or_create_key
 from edge.privacy import FaceBlur, thumbnail
 from edge.track import SessionTracker
-from edge.zones import CameraConfig, Zones
+from dataclasses import asdict
+
+from edge.zones import CameraConfig, Zones, config_hash
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -33,22 +35,24 @@ def run(cfg: CameraConfig, state: Path, uplink: str | None, tier: str = "whisper
     state.mkdir(parents=True, exist_ok=True)
     ip = integrity.IntegrityParams(**cfg.integrity)
     det_cfg = cfg.detect
-    unavailable = []
+    unavailable, errors = [], {}
     try:
         detector = Detector(str(ROOT / det_cfg["model"]), det_cfg.get("class_ids", [1]),
-                            det_cfg.get("threshold", 0.4), det_cfg.get("tile"))
+                            det_cfg.get("threshold", 0.4), det_cfg.get("tile"), nms_iou=det_cfg.get("nms_iou", 0.6),
+                            flip=det_cfg.get("flip", False), count_calib=det_cfg.get("count_calib"))
     except ModuleUnavailable as e:
         raise SystemExit(f"[{cfg.camera_id}] detection module unavailable: {e}")  # fail loudly
     fps = cfg.sample_fps or (5 if cfg.role == "door" else 1)
-    tracker = SessionTracker(fps) if cfg.role == "door" else None
+    tracker = SessionTracker(fps, cfg.track_buffer_s) if cfg.role == "door" else None
     zones = Zones(cfg)
+    cfg_hash = config_hash(asdict(cfg))
     events = EventBuilder([a["asset_id"] for a in cfg.assets])
     asset_boxes = {a["asset_id"]: [*np.min(a["zone"], 0), *np.max(a["zone"], 0)] for a in cfg.assets}
     tamper = integrity.TamperState(ip)
     clock = integrity.ClockCheck(ip)
     reader = integrity.ClockReader(cfg.timestamp_roi, cfg.timestamp_format) if cfg.timestamp_roi else None
     if reader and not reader.available:
-        unavailable.append("ocr")
+        unavailable.append("ocr"); errors["ocr"] = reader.error
     loops = integrity.LoopIndex(str(state / "phash.sqlite"), ip)
     blur = FaceBlur() if tier != "whisper" else None
     if blur and not blur.available:
@@ -85,7 +89,7 @@ def run(cfg: CameraConfig, state: Path, uplink: str | None, tier: str = "whisper
              "use": {k: round(v) for k, v in bucket.use.items()} or None,
              "clk": clk_drift, "ph": phash_min, "aid": ident or None,
              "ev": level, "flags": sorted(flags_min), "q": sharp, "na": unavailable or None,
-             "loop": loop_hit}
+             "loop": loop_hit, "cfg": cfg_hash}
         t_tier = "whisper"
         if tier == "normal" and flags_min and blur and blur.available and thumb_frame is not None:
             f["thumb"] = base64.b64encode(thumbnail(thumb_frame, blur)).decode()
@@ -112,6 +116,8 @@ def run(cfg: CameraConfig, state: Path, uplink: str | None, tier: str = "whisper
             det = tracker.update(det)
             crossings = zones.crossings(det)
         occ = zones.occupancy(det)
+        if detector.count_calib and cfg.role != "door":
+            occ = (detector.calibrated(occ[0]), occ[1])
         hits = {}
         for aid, (zone, _) in zones.assets.items():
             hits[aid] = bool(zone.trigger(det).any()) if len(det) else False
@@ -159,7 +165,8 @@ def run(cfg: CameraConfig, state: Path, uplink: str | None, tier: str = "whisper
     summary = {"summary": cfg.camera_id, "frames": n_frames, "wall_s": round(wall, 1), "provider": detector.provider,
                "fps_measured": round(n_frames / wall, 2) if wall else None,
                "packets": len(sent_packets), "mean_packet_bytes": round(float(np.mean(sent_packets)), 1) if sent_packets else 0,
-               "pending": outbox.pending(), "unavailable": unavailable}
+               "pending": outbox.pending(), "unavailable": unavailable, "errors": errors or None,
+               "config_hash": cfg_hash}
     print(json.dumps(summary), flush=True)
     return summary
 

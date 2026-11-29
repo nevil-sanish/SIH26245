@@ -14,7 +14,7 @@ FLAG_WEIGHT = {
     "clock_drift": 25, "clock_non_monotonic": 25, "loop": 25, "cross_centre_duplicate": 35,
     "frozen": 15, "covered": 15, "moved": 10,
     "ornamental_asset": 15, "asset_swapped": 25, "asset_missing": 20,
-    "inspection_shadow": 30, "data_gap": 5,
+    "inspection_shadow": 30, "data_gap": 5, "config_changed": 30, "chronic_unmatched": 30,
 }
 EVIDENCE_DISCOUNT = {"FULL": 1.0, "REDUCED": 0.6, "INSUFFICIENT": 0.3}
 

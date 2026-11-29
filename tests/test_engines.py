@@ -2,7 +2,8 @@
 import numpy as np
 
 from cloud.engines import assets, registry, risk, shadow
-from cloud.engines.reconcile import Params, Session, match_checkins, max_in_window, reconcile_session
+from cloud.engines.reconcile import (Params, Session, chronic_unmatched, match_checkins, max_in_window, occupancy_drop,
+                                    reconcile_session, unmatched_p_value)
 
 T0 = 1_760_000_000  # session start
 H = 3600
@@ -178,7 +179,10 @@ def test_noise_model_is_per_direction():
     n = measured_noise(door, None)
     assert (n.door_precision, n.door_recall) == (0.977, 1.0)
     assert (n.exit_precision, n.exit_recall) == (0.977, 1.0)      # 2 GT exits: too few, entry figures used
-    sweep = [{"clip": "G420_exits", "door_min_frames": k, "out": pr(0.8, 0.9, 42), "in": pr(None, None, 0)} for k in range(1, 9)]
+    import yaml
+    y = yaml.safe_load(open("edge/cameras/meva_G420_door.yaml"))
+    sweep = [{"clip": "G420_exits", "door_min_frames": k, "track_buffer_s": y.get("track_buffer_s", 2.0),
+              "threshold": y["detect"].get("threshold", 0.4), "out": pr(0.8, 0.9, 42), "in": pr(None, None, 0)} for k in range(1, 9)]
     n = measured_noise(door, None, sweep)
     assert (n.exit_precision, n.exit_recall) == (0.8, 0.9)
 
@@ -192,3 +196,46 @@ def test_small_walkout_depends_on_measured_exit_precision():
     assert "checkin_then_leave" not in reconcile_session(s, Params(exit_precision=0.25))["flags"]
     s.exits = s.exits[:2]                                            # 2 of 30: below the 10 % floor
     assert "checkin_then_leave" not in reconcile_session(s, Params(exit_precision=0.95))["flags"]
+
+
+# --- calibrated door recall, chronic proxying, walk-out fusion -------------------------------------
+def test_calibrated_null_matches_point_recall_when_calibration_is_large():
+    from scipy.stats import binom
+    big = unmatched_p_value(5, 30, Params(door_calib=(90_000, 10_000)))
+    assert abs(big - binom.sf(4, 30, 0.1)) < 0.01
+    # a small calibration (42 entries) widens the null: the same count is less surprising
+    assert unmatched_p_value(8, 30, Params(door_calib=(38, 4))) > unmatched_p_value(8, 30, Params(door_calib=(9000, 1000)))
+
+
+def test_chronic_catches_persistent_mild_proxying():
+    fraud = [(30, 6)] * 10                    # 3 proxies + ~3 missed detections per day
+    assert chronic_unmatched(fraud, (190, 10))["flag"]
+    assert not chronic_unmatched([(30, 3)] * 10, (180, 20))["flag"]      # honest: misses at the calibrated rate
+    assert not chronic_unmatched(fraud[:3], (190, 10))["flag"]           # too few sessions
+
+
+def test_chronic_refuses_on_a_poorly_calibrated_camera():
+    # 42-entry calibration (as measured on MEVA): its own uncertainty is too wide for a confident pooled flag
+    assert not chronic_unmatched([(30, 6)] * 10, (38, 4))["flag"]
+
+
+def test_occupancy_drop_is_relative():
+    t = np.arange(0, 200 * 60, 60)
+    o = np.where(t < 100 * 60, 31.0, 26.0)
+    assert occupancy_drop(t, o, 0, t[-1] + 1, []) == 5
+    assert abs(occupancy_drop(t, o * 0.8, 0, t[-1] + 1, []) - 4) < 1e-9         # a count bias scales, never invents, a drop
+    assert occupancy_drop(t, np.full(t.size, 31.0), 0, t[-1] + 1, []) == 0
+
+
+def test_small_walkout_door_and_room_camera_agree_R3b():
+    # 5 of 30 leave; the door sees 3 of them (exit recall ~0.75). Door alone: p ≈ 0.014, not below alpha 0.01.
+    s = honest(seed=3)
+    t = T0 + 2 * H
+    s.exits = list(np.linspace(t, t + 300, 3))
+    r = reconcile_session(s)
+    assert "checkin_then_leave" not in r["flags"]                    # room camera shows no drop: door errors explain it
+    occ_t = np.asarray(s.occ_t); occ = np.asarray(s.occ)
+    occ[occ_t > t + 300] -= 5
+    s.occ = list(occ)
+    r = reconcile_session(s)
+    assert "checkin_then_leave" in r["flags"] and r["signals"]["checkin_then_leave"]["occupancy_drop"] >= 4

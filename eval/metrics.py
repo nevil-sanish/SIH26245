@@ -28,7 +28,8 @@ ANN = ROOT / "data" / "raw" / "meva" / "annotations" / "annotation" / "DIVA-phas
 OUT = ROOT / "data" / "work" / "accuracy.json"
 FRAUD_FLAGS = {"unmatched_checkin", "burst", "ghost_session", "inflation", "checkin_then_leave", "trainee_hours_gap",
                "clock_drift", "clock_non_monotonic", "loop", "cross_centre_duplicate", "frozen", "covered", "moved",
-               "ornamental_asset", "asset_swapped", "inspection_shadow"}
+               "ornamental_asset", "asset_swapped", "inspection_shadow", "chronic_unmatched", "config_changed"}
+CENTRE_LEVEL = {"R2c", "N4"}   # multi-day scenarios: reported separately, not mixed into the per-session headline
 
 
 # --------------------------------------------------------------------------- MEVA ground truth
@@ -214,13 +215,46 @@ def measured_noise(door: dict | None, count: dict | None, sweep: list | None = N
         n.exit_recall, n.exit_precision = pr(door["out"] if door["out"]["gt"] >= 10 else None, (n.door_recall, n.door_precision))
     if sweep:
         import yaml
-        k = yaml.safe_load(open(ROOT / "edge" / "cameras" / "meva_G420_door.yaml")).get("door_min_frames", 1)
-        row = next((v for v in sweep if v["clip"] == "G420_exits" and v["door_min_frames"] == k), None)
+        y = yaml.safe_load(open(ROOT / "edge" / "cameras" / "meva_G420_door.yaml"))
+        k = (y.get("door_min_frames", 1), y.get("track_buffer_s", 2.0), y["detect"].get("threshold", 0.4))
+        row = next((v for v in sweep if v["clip"] == "G420_exits" and
+                    (v["door_min_frames"], v.get("track_buffer_s", 2.0), v.get("threshold", 0.4)) == k), None)
         if row:
             n.exit_recall, n.exit_precision = pr(row["out"], (n.exit_recall, n.exit_precision))
     if count:
         n.count_mae = count["mae"]
     return n
+
+
+def rates(conf: dict) -> dict:
+    fraud = [v for v in conf.values() if v["kind"] == "fraud"]
+    honest = [v for v in conf.values() if v["kind"] == "honest"]
+    return {"fraud_fn_rate": round(sum(v["FN"] for v in fraud) / max(1, sum(v["n"] for v in fraud)), 3),
+            "honest_fp_rate": round(sum(v["FP"] for v in honest) / max(1, sum(v["n"] for v in honest)), 3)}
+
+
+def split(conf: dict) -> tuple[dict, dict]:
+    """(per-session / video / series scenarios, centre-level multi-day scenarios)."""
+    return ({k: v for k, v in conf.items() if k not in CENTRE_LEVEL}, {k: v for k, v in conf.items() if k in CENTRE_LEVEL})
+
+
+def sensitivity(seeds: int, noise: Noise) -> list[dict]:
+    """How the H1 rates move when the world differs from the noise model: each door camera's true recall differs from
+    the measured value, the engine either assumes the measured point value (old behaviour) or uses a per-camera
+    install calibration (deployed), and a per-session room-count bias (correlated errors from a fixed view)."""
+    from dataclasses import replace
+    from redteam.runner import sims
+    out = []
+    cases = [(r, 0.0) for r in sorted({0.85, 0.88, round(noise.door_recall, 3), 0.93})] + [(round(noise.door_recall, 3), 0.15)]
+    for true_r, bias in cases:
+        nz = replace(noise, door_recall=true_r, count_bias_sd=bias)
+        for mode, er in (("point", noise.door_recall), ("calibrated", None)):
+            conf = confusion(sims(seeds, nz, engine_recall=er, levels=("event", "centre")))
+            out.append({"true_recall": true_r, "count_bias_sd": bias, "engine": mode,
+                        "session": rates(split(conf)[0]), "centre": rates(split(conf)[1]),
+                        "fp_by_scenario": {k: v["fp_rate"] for k, v in conf.items() if v["kind"] == "honest"},
+                        "fn_by_scenario": {k: v["fn_rate"] for k, v in conf.items() if v["kind"] == "fraud"}})
+    return out
 
 
 def run_all(seeds: int = 20, video: bool = True) -> dict:
@@ -244,10 +278,8 @@ def run_all(seeds: int = 20, video: bool = True) -> dict:
     if video and (ROOT / "data" / "edge_state").exists():
         rows += video_scenarios()
     res["confusion"] = confusion(rows)
-    fraud = [v for v in res["confusion"].values() if v["kind"] == "fraud"]
-    honest = [v for v in res["confusion"].values() if v["kind"] == "honest"]
-    res["overall"] = {"fraud_fn_rate": round(sum(v["FN"] for v in fraud) / max(1, sum(v["n"] for v in fraud)), 3),
-                      "honest_fp_rate": round(sum(v["FP"] for v in honest) / max(1, sum(v["n"] for v in honest)), 3)}
+    res["overall"], res["centre_level"] = (rates(x) for x in split(res["confusion"]))
+    res["sensitivity"] = sensitivity(seeds, noise)
     res["bandwidth"] = bandwidth()
     hm = ROOT / "models" / "head_metrics.json"
     res["head_model"] = json.loads(hm.read_text()) if hm.exists() else None

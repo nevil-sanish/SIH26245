@@ -7,6 +7,8 @@ defaults:
   session: {start: "10:00", hours: 4}
   arrival_spread_min: 20
   checkin_delay_s: [5, 90]          # face-auth check-in happens shortly after walking in
+  calib_entries: 400                # per-camera door calibration at install: officer counts ~400 entries (2–3 arrival
+                                    # windows, from the sealed door clip) — calibration size sets chronic-test power
 
 scenarios:
   R1: {name: "Bulk check-in, empty room", level: event, expect: [unmatched_checkin, burst, ghost_session, inflation],
@@ -21,6 +23,8 @@ scenarios:
         params: {checkins: 30, present: 27}}
   R3b: {name: "Small walk-out: 5 of 30 leave (subtle)", level: event, expect: [checkin_then_leave, trainee_hours_gap],
         params: {present: 30, leave: 5, leave_after_min: 20}}
+  R2c: {name: "Chronic mild proxying: 3 of 30 absent on each of 20 days (centre level)", level: centre,
+        expect: [chronic_unmatched], params: {session: R2b, days: 20}}
   R4: {name: "Replayed footage (yesterday's DVR clip)", level: video, expect: [clock_drift, loop],
        params: {clip: G420_busy, replay_offset_days: 1}}
   R5: {name: "Same clip from two centres", level: video, expect: [cross_centre_duplicate],
@@ -37,3 +41,4 @@ scenarios:
   N2: {name: "Lunch break", level: event, expect: none, params: {present: 30, lunch: ["12:00", "12:30"]}}
   N3: {name: "Trainees move to a workshop (practical slot in another room)", level: event, expect: none,
        params: {present: 30, move: ["12:30", "14:00"]}}
+  N4: {name: "Twenty honest days at one centre (centre level)", level: centre, expect: none, params: {session: N1, days: 20}}

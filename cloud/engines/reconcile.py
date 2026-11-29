@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 from scipy.optimize import linear_sum_assignment
-from scipy.stats import binom, poisson
+from scipy.stats import betabinom, binom, poisson
 
 # Defaults; every one is overridable through `Params` (cloud config / API query).
 @dataclass
@@ -33,6 +33,14 @@ class Params:
     hours_gap_frac: float = 0.2
     min_coverage: float = 0.7      # occupancy samples must cover ≥ 70 % of session time
     sample_s: float = 60           # occupancy sample spacing in the cloud (Whisper = 60 s)
+    # Per-camera door calibration (entries TP, FN) from an officer-counted arrival window and/or inspection days.
+    # When set, missed-detection uncertainty is carried into the null (beta-binomial) instead of a point recall.
+    door_calib: tuple[int, int] | None = None
+    # Walk-out fusion: weaker door evidence (p < leave_alpha_fused) counts when the room camera independently shows a
+    # sustained occupancy drop. Door errors and room-count errors are independent, so both agreeing is rare by chance.
+    leave_alpha_fused: float = 0.1
+    drop_min: float = 3.0          # occupancy drop (people) between the medians before / after the best split
+    drop_side: int = 20            # samples on each side of the split (minutes)
 
 
 # Weights of each signal in the 0–100 Integrity Score. Sum = 100.
@@ -75,6 +83,51 @@ def _in_slots(t, slots):
     for s, e in slots:
         m |= (t >= s) & (t < e)
     return m
+
+
+def unmatched_p_value(k: int, n: int, p: Params) -> float:
+    """P(≥ k of n check-ins unmatched | everyone present), from missed door detections only."""
+    if not n:
+        return 1.0
+    if p.door_calib:
+        tp, fn = p.door_calib
+        return float(betabinom.sf(k - 1, n, fn + 1, tp + 1))     # miss rate ~ Beta(FN + 1, TP + 1)
+    return float(binom.sf(k - 1, n, 1 - p.door_recall))
+
+
+def occupancy_drop(occ_t, occ, lo, hi, breaks, side=20) -> float:
+    """Largest sustained fall in room occupancy inside [lo, hi): max over split points of median(before) − median(after),
+    with ≥ `side` samples on each side, break slots excluded. Relative, so a per-camera count bias cancels."""
+    t, o = np.asarray(occ_t, float), np.asarray(occ, float)
+    if not t.size:
+        return 0.0
+    m = (t >= lo) & (t < hi) & ~_in_slots(t, breaks)
+    o = o[m]
+    if o.size < 2 * side:
+        return 0.0
+    return float(max(np.median(o[:k]) - np.median(o[k:]) for k in range(side, o.size - side + 1)))
+
+
+def chronic_unmatched(sessions: list[tuple[int, int]], calib: tuple[int, int], alpha: float = 0.001,
+                      min_sessions: int = 5, min_excess: float = 0.05) -> dict:
+    """Centre-level H1: unmatched check-ins pooled over recent FULL-evidence sessions.
+
+    sessions: (check-ins, unmatched) per session. calib: this door camera's (TP, FN) for entries. A centre that proxies
+    3 of 30 every day is invisible in one session but accumulates evidence; the null carries the calibration's own
+    uncertainty (beta-binomial), so a poorly calibrated camera cannot produce a confident flag. Stricter alpha than the
+    session test because the window is re-tested every day.
+    """
+    n = sum(a for a, _ in sessions)
+    k = sum(b for _, b in sessions)
+    tp, fn = calib
+    miss = (fn + 1) / (tp + fn + 2)
+    pv = float(betabinom.sf(k - 1, n, fn + 1, tp + 1)) if n and k else 1.0
+    share = k / n if n else 0.0
+    flag = len(sessions) >= min_sessions and pv < alpha and share - miss >= min_excess
+    return {"flag": flag, "sessions": len(sessions), "checkins": n, "unmatched": k, "p_value": round(pv, 6),
+            "severity": min(1.0, max(0.0, share - miss) / max(1 - miss, 1e-9)),
+            "detail": f"{k}/{n} check-ins over {len(sessions)} sessions had no door entry; this camera's calibrated "
+                      f"miss rate explains ≈{miss * n:.0f} (calibration {tp + fn} entries; p={pv:.2g})"}
 
 
 @dataclass
@@ -130,14 +183,15 @@ def reconcile_session(s: Session, p: Params = Params()) -> dict:
         pairs, unmatched = match_checkins(s.checkins, s.entries, p.window_s)
         uf = len(unmatched) / n if n else 0.0
         k = len(unmatched)
-        p_val = float(binom.sf(k - 1, n, 1 - p.door_recall)) if n else 1.0
+        p_val = unmatched_p_value(k, n, p)
         # severity = unmatched share beyond what missed detections explain
-        excess = max(0.0, uf - (1 - p.door_recall)) / max(p.door_recall, 1e-9)
+        rec = (p.door_calib[0] + 1) / (sum(p.door_calib) + 2) if p.door_calib else p.door_recall
+        excess = max(0.0, uf - (1 - rec)) / max(rec, 1e-9)
         signals["unmatched_checkin"] = {
             "value": k, "flag": uf >= p.unmatched_frac and k >= 2 and p_val < p.alpha,
             "severity": excess, "p_value": round(p_val, 5),
             "detail": f"{k}/{n} check-ins have no door entry within ±{p.window_s:.0f} s "
-                      f"(expected ≤{(1 - p.door_recall) * n:.0f} from missed detections; p={p_val:.3g})"}
+                      f"(expected ≤{(1 - rec) * n:.0f} from missed detections; p={p_val:.3g})"}
         result["matched"] = [[float(s.checkins[a]), float(s.entries[b])] for a, b in pairs]
         result["unmatched"] = [float(s.checkins[i]) for i in unmatched]
 
@@ -152,11 +206,16 @@ def reconcile_session(s: Session, p: Params = Params()) -> dict:
         # honest explanation: false exits (measured precision) + re-entries the door camera missed (measured recall)
         lam = max(0.5, len(ex) * (1 - p.exit_precision) + len(en) * (1 - p.door_recall))
         p_leave = float(poisson.sf(departures - 1, lam)) if departures else 1.0
-        signals["checkin_then_leave"] = {"value": departures,
-                                         "flag": lf >= p.leave_frac and departures >= 2 and p_leave < p.alpha,
-                                         "severity": min(1.0, lf), "p_value": round(p_leave, 5),
+        drop = occupancy_drop(occ_t, occ, lo, hi, s.breaks, p.drop_side)
+        door_alone = lf >= p.leave_frac and departures >= 2 and p_leave < p.alpha
+        fused = departures >= 2 and p_leave < p.leave_alpha_fused and drop >= max(p.drop_min, 0.5 * departures)
+        signals["checkin_then_leave"] = {"value": departures, "flag": door_alone or fused,
+                                         "severity": min(1.0, max(lf, drop / n if n else 0.0)), "p_value": round(p_leave, 5),
+                                         "occupancy_drop": round(drop, 1),
                                          "detail": f"{departures} net departures mid-session (not breaks); "
-                                                   f"≈{lam:.1f} expected from door errors, p={p_leave:.3g}"}
+                                                   f"≈{lam:.1f} expected from door errors, p={p_leave:.3g}; "
+                                                   f"room occupancy fell by {drop:.0f}"
+                                                   + (" (door and room camera agree)" if fused and not door_alone else "")}
 
     # Occupancy-based signals (room camera; available at FULL and REDUCED).
     teach_mask = in_session & ~_in_slots(occ_t, s.breaks)

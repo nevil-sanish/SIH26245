@@ -10,12 +10,12 @@ from datetime import datetime, timedelta
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from cloud.db import (AssetObservation, AssetRegistry, Batch, Centre, Checkin, DataGap, DoorEvent, Enrolment, Flag,
+from cloud.db import (AssetObservation, AssetRegistry, Batch, Camera, Centre, Checkin, DataGap, DoorEvent, Enrolment, Flag,
                       Inspection, IntegrityEvent, KeyframeHash, OccupancySample, Packet, Reconciliation,
                       SanctionedInventory, TimetableSlot, TrainerSchedule)
 from cloud.engines import assets as asset_engine
 from cloud.engines import registry, risk, shadow
-from cloud.engines.reconcile import Params, Session as RSession, reconcile_session
+from cloud.engines.reconcile import Params, Session as RSession, chronic_unmatched, reconcile_session
 from edge import IST
 from edge.evidence import TAMPER, batch_level
 
@@ -38,6 +38,8 @@ NEXT_STEP = {
     "asset_missing": "Verify sanctioned equipment at the next visit.",
     "inspection_shadow": "Schedule an unannounced inspection outside the usual audit pattern.",
     "data_gap": "Data missing during scheduled sessions: confirm power/connectivity status with the centre.",
+    "config_changed": "The edge ran a calibration nobody approved: compare it with the approved door line/zones and re-approve or reject.",
+    "chronic_unmatched": "Unmatched check-ins persist across many sessions beyond what this door camera's calibrated recall explains: plan an unannounced visit at check-in time.",
 }
 
 
@@ -70,7 +72,42 @@ def _label(rows) -> str:
     return "simulated" if "simulated" in labels else "measured"
 
 
-def reconcile_batch_day(db: Session, b: Batch, date: str, p: Params = Params()) -> dict | None:
+def door_calibration(db: Session, b: Batch) -> tuple[int, int] | None:
+    """(TP, FN) of door entries for this batch's door camera: the officer-counted install calibration stored on the
+    camera (`_door_calib`: {"in_tp", "in_fn"}) plus sessions on inspection days, when an officer was present and every
+    check-in is genuine (matched = TP, unmatched = FN). None = uncalibrated camera."""
+    if not b.door_cam:
+        return None
+    cam = db.get(Camera, f"{b.centre_id}:{b.door_cam}")
+    cal = ((cam.config or {}).get("_door_calib") or {}) if cam else {}
+    tp, fn = int(cal.get("in_tp", 0)), int(cal.get("in_fn", 0))
+    insp = {i.date for i in db.scalars(select(Inspection).where(Inspection.centre_id == b.centre_id))}
+    for r in db.scalars(select(Reconciliation).where(Reconciliation.batch_id == b.id, Reconciliation.date.in_(insp),
+                                                     Reconciliation.evidence_level == "FULL")):
+        res = r.result or {}
+        tp, fn = tp + len(res.get("matched", [])), fn + len(res.get("unmatched", []))
+    return (tp, fn) if tp + fn >= 30 else None
+
+
+def chronic_flag(db: Session, b: Batch, window: int = 20):
+    """Centre-level H1 over the batch's last `window` FULL-evidence sessions (needs a calibrated door camera)."""
+    cal = door_calibration(db, b)
+    if cal is None:
+        return None
+    recs = db.scalars(select(Reconciliation).where(Reconciliation.batch_id == b.id, Reconciliation.evidence_level == "FULL")
+                      .order_by(Reconciliation.date.desc()).limit(window)).all()
+    per = [(r.result.get("checkins", 0), len(r.result.get("unmatched", []))) for r in recs if r.result]
+    res = chronic_unmatched(per, cal)
+    if res["flag"]:
+        upsert_flag(db, b.centre_id, b.id, recs[0].date, "chronic_unmatched", res["severity"], "FULL", res["detail"],
+                    {"sessions": [r.date for r in recs], "p_value": res["p_value"], "calibration": list(cal)},
+                    _label(recs))
+    return res
+
+
+def reconcile_batch_day(db: Session, b: Batch, date: str, p: Params | None = None) -> dict | None:
+    if p is None:
+        p = Params(door_calib=door_calibration(db, b))
     d0, d1 = _day_bounds(date)
     slots = db.scalars(select(TimetableSlot).where(TimetableSlot.batch_id == b.id, TimetableSlot.start >= d0,
                                                    TimetableSlot.start < d1)).all()
@@ -138,7 +175,7 @@ def reconcile_batch_day(db: Session, b: Batch, date: str, p: Params = Params()) 
 
 def integrity_flags(db: Session, c: Centre):
     evs = db.scalars(select(IntegrityEvent).where(IntegrityEvent.centre_id == c.id,
-                                                  IntegrityEvent.kind.in_(TAMPER))).all()
+                                                  IntegrityEvent.kind.in_((*TAMPER, "config_changed")))).all()
     by = defaultdict(list)
     for e in evs:
         by[(datetime.fromtimestamp(e.ts, IST).strftime("%Y-%m-%d"), e.kind)].append(e)
@@ -152,6 +189,10 @@ def integrity_flags(db: Session, c: Centre):
         elif kind == "loop":
             hit = next((r.value.get("loop") for r in rows if r.value and r.value.get("loop")), None) or {}
             txt = f"Keyframe matches this camera's view on {hit.get('other_day', 'another day')} (Hamming {hit.get('hamming', '?')}/64, people present)"
+        elif kind == "config_changed":
+            v = rows[0].value or {}
+            txt = (f"{rows[0].cam} ran calibration {v.get('running')} instead of the approved {v.get('approved')} "
+                   f"for {mins} packet-minute(s)")
         else:
             txt = f"{kind.replace('_', ' ')} detected on {rows[0].cam} for {mins} packet-minute(s)"
         # The tamper itself is directly observed (FULL); it is the attendance decision that abstains.
@@ -261,6 +302,8 @@ def run_centre(db: Session, centre_id: str, dates: list[str] | None = None) -> d
         for d in ds:
             if reconcile_batch_day(db, b, d):
                 out["sessions"] += 1
+        db.flush()
+        chronic_flag(db, b)
     integrity_flags(db, c)
     asset_flags(db, c)
     inventory_flags(db, c)

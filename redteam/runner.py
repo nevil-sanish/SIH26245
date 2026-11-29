@@ -15,6 +15,8 @@ import json
 from datetime import datetime, timedelta
 from pathlib import Path
 
+import numpy as np
+
 from edge import IST
 from redteam.generators import (SCENARIOS, Noise, burn_clock, event_session, freeze_and_cover, r7_asset_days,
                                 r8_identity_days, r9_centre_days)
@@ -126,15 +128,52 @@ def export_demo():
     print(f"exported {n} packets for {len(keys)} centres → data/demo/")
 
 
-def sims(seeds: int = 20, noise: Noise = Noise()) -> list[dict]:
-    """Run every event/series scenario `seeds` times through the cloud engines. One row per run."""
+def door_calibration(seed: int, recall: float, entries: int | None = None) -> tuple[int, int]:
+    """Simulated install calibration of one door camera: `entries` officer-counted entries, each detected with the
+    camera's true recall. Returns (TP, FN)."""
+    n = entries or SCENARIOS["defaults"]["calib_entries"]
+    tp = int(np.random.default_rng(10_000 + seed).binomial(n, recall))
+    return tp, n - tp
+
+
+def centre_days(sid: str, seed: int, noise: Noise, params, days: int) -> dict:
+    """`days` sessions of scenario `sid` at one centre → per-session flags + the centre-level chronic test."""
+    from cloud.engines.reconcile import chronic_unmatched, reconcile_session
+    per, fired = [], set()
+    for i in range(days):
+        s, _ = event_session(sid, seed * 100 + i, noise, datetime(2026, 9, 1, tzinfo=IST) + timedelta(days=i))
+        r = reconcile_session(s, params)
+        fired |= set(r.get("flags", []))
+        per.append((r["checkins"], len(r["unmatched"])))
+    ch = chronic_unmatched(per, params.door_calib)
+    return {"session_flags": sorted(fired), "chronic": ch}
+
+
+def sims(seeds: int = 20, noise: Noise = Noise(), engine_recall: float | None = None,
+         levels: tuple[str, ...] = ("event", "series", "centre")) -> list[dict]:
+    """Run every event/series scenario `seeds` times through the cloud engines. One row per run.
+    engine_recall: what the engine *believes* the door recall is (None = calibrated per camera, as deployed); set it to
+    test mis-calibration (simulated cameras keep noise.door_recall as their true recall)."""
     from cloud.engines import assets as A
     from cloud.engines import shadow
     from cloud.engines.reconcile import Params, reconcile_session
-    params = Params(door_recall=noise.door_recall, exit_precision=noise.exit_precision)
     rows = []
     for sid, sc in SCENARIOS["scenarios"].items():
+        if sc["level"] not in levels:
+            continue
         for seed in range(seeds):
+            # Each simulated centre has its own door camera, calibrated at install with its true recall.
+            calib = door_calibration(seed, noise.door_recall) if engine_recall is None else None
+            params = Params(door_recall=engine_recall or noise.door_recall, exit_precision=noise.exit_precision,
+                            door_calib=calib)
+            if sc["level"] == "centre":
+                if params.door_calib is None:   # mis-calibration mode: the engine's belief as a large calibration
+                    params.door_calib = (round(1000 * params.door_recall), 1000 - round(1000 * params.door_recall))
+                out = centre_days(sc["params"]["session"], seed, noise, params, sc["params"]["days"])
+                rows.append({"scenario": sid, "seed": seed, "honest": sc["expect"] == "none", "expect": sc["expect"],
+                             "fired": ["chronic_unmatched"] if out["chronic"]["flag"] else [],
+                             "session_flags": out["session_flags"], "p_value": out["chronic"]["p_value"]})
+                continue
             if sc["level"] == "event":
                 s, gt = event_session(sid, seed, noise)
                 r = reconcile_session(s, params)

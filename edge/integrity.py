@@ -109,7 +109,9 @@ class ClockReader:
             from paddleocr import TextRecognition  # recognition-only model: the ROI is already a text line
             self._ocr = TextRecognition(model_name="en_PP-OCRv5_mobile_rec")
         except Exception as e:  # noqa: BLE001 — any import/model failure = module unavailable
+            import traceback
             self._ocr, self.error = None, f"PaddleOCR unavailable: {e!r}"
+            print(f"[ocr] {self.error}\n{traceback.format_exc()}", flush=True)
 
     @property
     def available(self) -> bool:

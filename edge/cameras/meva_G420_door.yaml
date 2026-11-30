@@ -6,9 +6,10 @@ role: door
 source: data/work/clips/G420_busy.mp4
 start_time: "2026-10-19T12:00:00"
 sample_fps: 5
-detect: {model: models/rfdetr_nano_coco.onnx, class_ids: [1], threshold: 0.4}
+detect: {model: models/rfdetr_nano_coco.onnx, class_ids: [1], threshold: 0.3}
 door_line: [[559, 479], [873, 559]]
 entry_direction: in_is_right_to_left
-door_min_frames: 2          # chosen by `python -m eval.robustness --door-sweep` (exits clip F1)
+door_min_frames: 2          # door_min_frames, track_buffer_s, detect threshold:
+track_buffer_s: 2.0         # chosen by `python -m eval.robustness --door-sweep` (exits clip F1)
 timestamp_roi: [14, 12, 340, 44]
 timestamp_format: "%d-%m-%Y %H:%M:%S"

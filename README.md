@@ -32,10 +32,12 @@ dashboard http://localhost:3000 (accounts in `data/demo/users.yaml`), API http:/
 ## Status
 
 Built: edge pipeline, cloud API + engines, red-team simulator, evaluation suite, dashboard (EN/HI), docs.
-Measured on Kaggle T4, 2026-10-22 (final run, `docs/ACCURACY_REPORT.md`): door P/R 1.000 / 0.955 on MEVA, per-frame count
-MAE 0.89, head-count MAE **1.65** on SCUT-HEAD classroom images (target 1.5; threshold and tile chosen on validation),
-fraud missed **13.1 %** (target 10 %; all blatant cases caught), honest controls falsely flagged 0.8 %, edge 4.9 fps on
-4 CPU cores, ≈ 16–18 KB/h per camera. Both misses are accepted limits, documented in `docs/DECISIONS.md`.
+Measured on Kaggle T4, 2026-11-30 (final run, `docs/ACCURACY_REPORT.md`): door P/R 1.000 / 0.955 on MEVA, per-frame count
+MAE 0.89, deployed ONNX head-count MAE **1.57** on SCUT-HEAD classroom images (target 1.5; options and threshold chosen
+on validation), fraud missed **10.9 %** per session (target 10 %; all blatant cases caught; the remainder is mild proxying
+that one session cannot see, and the 20-day centre-level check catches 85 % of it with 0 % honest centres flagged),
+honest controls falsely flagged 0.8 %, OCR clock check live, 36/36 tests, demo check OK. Both near-misses are documented
+in `docs/DECISIONS.md`.
 Own college footage: to be added; every eval script re-runs on it unchanged.
 
 Data attribution: MEVA dataset by Kitware Inc. and IARPA, CC BY 4.0.

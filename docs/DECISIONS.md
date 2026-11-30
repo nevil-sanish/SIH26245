@@ -128,4 +128,10 @@ R2b / R3b misses, so a reader can discount them; both are new evidence paths, no
 | Door sweep adds the ByteTrack lost-track buffer (2 / 4 s) and detector threshold (0.4 / 0.3); sampling stays 5 fps | exit recall 0.756 limits R3b; the 4-vCPU benchmark processes ≈ 4–5 frames/s, so a faster door rate is not affordable |
 | Robustness table drops its fps column; CI runs Python 3.11 (as the pipeline) | those rows ran on CUDA (40–49 fps) next to one CPU-speed row, so the column did not compare |
 
-Results of the run with these changes: see the section below once it is filled.
+Results of the run with these changes (Kaggle T4, 2026-11-30, commit 28615e3):
+- OCR available on every measured run (root cause of the old failure: an inherited notebook matplotlib backend, plus
+  PaddleX refusing re-init in one process); `clock_drift` is now measured. 36/36 tests, MODULE_CHECK_OK, DEMO_CHECK_OK.
+- Head model: fine-tune v3 (stage 2 chosen on valid, PyTorch valid 1.631 / test 1.548). Deployed ONNX option: no tile,
+  NMS 0.8, no flip, threshold 0.38: valid 1.570, **test 1.572** (bias -0.10), was 1.722. Target 1.5 still just missed.
+- Fraud FN 10.9 % per session (target 10 %), honest FP 0.8 %. R2b (3 of 30 absent, one session) is the remaining miss;
+  R2c (same, 20 days) is caught 85 % with 0 % honest centres flagged. Not tuned further: that would fit the test.
